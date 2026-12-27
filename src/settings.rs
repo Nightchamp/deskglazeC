@@ -42,6 +42,24 @@ const PAY_ALIPAY: &[u8] = include_bytes!("../assets/pay-alipay.png");
 const QR: f32 = 200.0;
 const ACCENTS: [u32; 8] = [0x0A84FF, 0x5E5CE6, 0xBF5AF2, 0xFF375F, 0xFF453A, 0xFF9F0A, 0x30D158, 0x8E8E93];
 const APP_KEYS: [(&str, &str); 5] = [("set.off", ""), ("set.hotkey.win", "win"), ("set.hotkey.alt", "alt+space"), ("Ctrl+`", "ctrl+`"), ("set.hotkey.ctrlalt", "ctrl+alt+space")];
+pub const APP_VIEW_KEYS: [(&str, &str); 8] = [
+    ("set.off", ""),
+    ("set.hotkey.win", "win"),
+    ("set.hotkey.alt", "alt+space"),
+    ("Ctrl+`", "ctrl+`"),
+    ("set.hotkey.ctrlalt", "ctrl+alt+space"),
+    ("set.hotkey.ctrlshift", "ctrl+shift+space"),
+    ("Alt+Q", "alt+q"),
+    ("Alt+Shift+Space", "alt+shift+space"),
+];
+pub fn apps_key_label(k: &str) -> String {
+    let k = k.trim();
+    if k.is_empty() { return tr("set.off").into(); }
+    APP_VIEW_KEYS.iter()
+        .find(|(_, v)| config::same_hotkey(v, k))
+        .map(|(lbl, _)| tr(lbl).into())
+        .unwrap_or_else(|| k.into())
+}
 
 /// bar 是顶栏的 (材质, 底色浓度)：1 毛玻璃 3 透明 4 纯色
 struct Preset { name: &'static str, note: &'static str, style: u8, alpha: f32, blur: f32, radius: f32, margin: f32, bar: (u8, f32), tile: bool, /** 图标配色、顶栏胶囊 */ look: u8, pill: u8, /** 配色 */ pal: u8 }
@@ -1061,6 +1079,7 @@ impl App {
             if self.cfg.bar_style != 0 { r.slide(t!("set.tint"), "bar_alpha", pc); }
             r.pick(t!("set.ink"), "bar_ink", &[t!("set.auto"), t!("set.light"), t!("set.dark")]);
             r.pick(t!("set.bar.max"), "bar_max", &[t!("set.bar.max.same"), t!("set.bar.max.darker"), t!("set.bar.max.window"), t!("set.black")]);
+            if self.cfg.bar_max != 0 { r.flip(t!("set.bar.max.any"), "bar_max_any"); }
             r.note(t!("set.ink.note"));
             r.head(t!("set.shape"));
             r.flip(t!("set.bold"), "bar_bold");
@@ -1228,6 +1247,7 @@ impl App {
         }
         r.pick(t!("set.apps.fx"), "apps_fx", &[t!("set.fx.zoom"), t!("set.fx.lift"), t!("set.fx.bounce"), t!("set.fx.light")]);
         r.pick(t!("set.apps.tab"), "apps_tab", &[t!("apps.tab.often"), t!("apps.tab.all"), t!("apps.tab.letter"), t!("apps.tab.kind"), t!("apps.tab.group")]);
+        r.pick(t!("set.apps.pins"), "apps_start_pins", &[t!("set.apps.pins.system"), t!("set.apps.pins.dock"), t!("set.apps.pins.both")]);
         r.pick(t!("set.apps.group_view"), "apps_group_view", &[t!("group.view.short.folder"), t!("group.view.short.list")]);
         if self.cfg.apps_group_view == 0 {
             r.slide(t!("set.icon.size"), "group_icon", px);
@@ -1415,20 +1435,39 @@ impl App {
         r.note(&t!("set.render.now", now));
     }
 
-    /// 打开应用面板的快捷键：应用面板页和快捷键页都有
+    /// 打开应用面板的快捷键：默认样式 + 按面板样式分别绑定，应用面板页和快捷键页都有
     fn apps_key(&self, r: &mut Rows) {
         let key = self.cfg.apps_key();
-        r.seg(t!("set.hotkey.apps"), (r.l() - 32.0).max(r.x() + 110.0), &APP_KEYS.map(|k| tr(k.0)), APP_KEYS.iter().position(|k| k.1 == key), |i| Act::AppsKey(APP_KEYS[i].1));
+        r.seg(t!("set.hotkey.apps"), (r.l() - 32.0).max(r.x() + 110.0), &APP_KEYS.map(|k| tr(k.0)), APP_KEYS.iter().position(|k| config::same_hotkey(k.1, key)), |i| Act::AppsKey(None, APP_KEYS[i].1));
         if !self.hot_bad.is_empty() { r.note(&t!("set.hotkey.bad", self.hot_bad.join(t!("set.sep")))); }
-        if key != "win" { return; }
-        r.note(t!("set.hotkey.win.note"));
-        // 管理员窗口在前台时要靠助手
-        if !crate::admin::useful() { return; }
-        if !self.cfg.admin { r.note(t!("set.hotkey.win.admin")); } else if crate::admin::stale() {
-            r.note(t!("set.hotkey.win.old"));
-            let (fg, me) = (r.g.fg(), std::env::current_exe().unwrap_or_default().to_string_lossy().to_string());
-            r.btns(vec![(t!("set.admin.update"), fg, Act::Launch(me, "--admin-update".into()))]);
+        if self.cfg.has_win_apps_key() {
+            r.note(t!("set.hotkey.win.note"));
+            // 管理员窗口在前台时要靠助手
+            if crate::admin::useful() {
+                if !self.cfg.admin { r.note(t!("set.hotkey.win.admin")); } else if crate::admin::stale() {
+                    r.note(t!("set.hotkey.win.old"));
+                    let (fg, me) = (r.g.fg(), std::env::current_exe().unwrap_or_default().to_string_lossy().to_string());
+                    r.btns(vec![(t!("set.admin.update"), fg, Act::Launch(me, "--admin-update".into()))]);
+                }
+            }
         }
+        r.head(t!("set.hotkey.views"));
+        for (i, vname) in crate::launcher::VIEWS.iter().enumerate() {
+            let k = self.cfg.apps_key_for(Some(i as u8));
+            let lbl = apps_key_label(k);
+            r.row();
+            let g = r.g;
+            r.label(tr(vname));
+            r.more(&lbl);
+            let b = R::new(r.e() - 170.0, r.y + 6.0, 170.0, 26.0);
+            g.fill(b, 13.0, g.track());
+            if r.over(b) { g.fill(b, 13.0, g.hover()); }
+            g.text(&lbl, R::new(b.x + 14.0, b.y, b.w - 38.0, b.h), 12.0, !k.is_empty(), Al::L, g.fg());
+            g.glyph(0xE70D, R::new(b.x + b.w - 26.0, b.y, 20.0, b.h), 9.0, g.fg2());
+            r.hit(b, Act::AppsKeyMenu(i as u8));
+            r.y += 38.0;
+        }
+        r.note(t!("set.hotkey.views.note"));
     }
 
     fn tab_keys(&self, r: &mut Rows) {
@@ -2343,7 +2382,10 @@ impl App {
                 if k == "style" { self.cfg.alpha = a(i); self.cfg.blur = 1.0; }
                 let b = |s: u8| match s { LIQUID => 0.70, CLEAR => 0.45, SOLID => 1.0, _ => 0.80 };
                 if k == "panel_style" && i > 0 { self.cfg.panel_alpha = b(i - 1); }
-                if k == "apps_view" { if let Some(p) = self.prefs.as_mut().filter(|p| matches!(p.kind, Kind::Apps)) { (p.tab, p.scroll) = (0, 0.0); p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; } }
+                if k == "apps_view" {
+                    if let Some(p) = self.prefs.as_mut().filter(|p| matches!(p.kind, Kind::Apps)) { p.apps_view = None; (p.tab, p.scroll) = (0, 0.0); p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; }
+                    for v in &mut self.rest { if let Some(p) = v.pop.as_mut().filter(|p| matches!(p.kind, Kind::Apps)) { p.apps_view = None; (p.tab, p.scroll) = (0, 0.0); p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; } }
+                }
                 if k == "apps_group_view" && i != 0 {
                     if let Some(p) = self.prefs.as_mut().filter(|p| matches!(p.kind, Kind::Apps)) { p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; }
                     for v in &mut self.rest { if let Some(p) = v.pop.as_mut().filter(|p| matches!(p.kind, Kind::Apps)) { p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; } }
@@ -2377,10 +2419,7 @@ impl App {
             }
             Act::Preset(i) => PRESETS[i.min(PRESETS.len() - 1)].put(&mut self.cfg.o),
             Act::ClockFmt(f) => { let (s, l) = (self.cfg.secs(), self.cfg.clock_lunar()); self.cfg.clock = f.into(); self.cfg.set_secs(s); self.cfg.set_clock_lunar(l); }
-            Act::AppsKey(k) => {
-                self.cfg.hotkeys.retain(|h| h.target != ":apps");
-                if !k.is_empty() { self.cfg.hotkeys.push(Hotkey { keys: k.into(), target: ":apps".into(), args: String::new() }); }
-            }
+            Act::AppsKey(view, k) => self.cfg.set_apps_key(view, k),
             Act::Place(m, z) => {
                 let is_slot = self.plugins.list.iter().any(|p| p.is_slot() && config::own(&p.id) == Some(m));
                 if is_slot && z == 2 && self.cfg.zone_of(m) != 2 {

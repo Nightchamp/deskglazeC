@@ -127,7 +127,7 @@ opts! {
         apps_button = true, show_bin = true, apps_names = true, apps_tools = false, apps_junk = false, show_running = true, desk_here = false, labels = true, bounce = true, genie = true, panel_fx = true, wobble = false, click_min = true, wheel = false,
         bar = true, st_battery = true, st_percent = false, st_net = true, st_volume = true, st_control = true, dnd = false, admin = true,
         dock = true, lens = false, task_names = false, dot_accent = false, accent_auto = false, bar_bold = false, dim = false, hover_box = false, apps_end = false, stack = true, wins_here = true, tray_notes = true, tray_drag = false, bar_autohide = false, bar_sliver = false, lunar = true, badges = false,
-        slide_fx = true, dock_float = false, text_follow = false,
+        slide_fx = true, dock_float = false, text_follow = false, bar_max_any = false,
     }
     num {
         icon = 48.0, 28.0, 80.0; mag_scale = 1.6, 1.1, 2.2; gap = 6.0, 0.0, 24.0; radius = 0.30, 0.0, 0.5;
@@ -142,7 +142,7 @@ opts! {
     }
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 6; toast_pos = 0, 4;
-        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 5; apps_sort = 0, 4; apps_group_view = 0, 2;
+        panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 5; apps_sort = 0, 4; apps_group_view = 0, 2; apps_start_pins = 0, 3;
         bar_pos = 0, 2; dock_pos = 0, 3; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 5;
         lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 4;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
@@ -318,6 +318,14 @@ impl Default for Config {
             o: Opts { lunar: crate::lang::zh(), ..Opts::default() }, clock: t!("clock.1").into(), zones: [zone("logo,app,menu"), vec![], zone("plugins,tray,desks,ime,status,notif,clock")],
             hotkeys: vec![], plugins: vec![], plug_order: vec![], sets: vec![], pins: vec![], hidden: vec![], kinds: vec![], groups: vec![], mutes: vec![], trays: vec![], tray_order: vec![], control: ctls(CONTROL), ctl_order: vec![], icons: vec![], screens: vec![], home: String::new(), over: vec![], tones: None, win: (0.0, 0.0), first_run: true,
         }
+    }
+}
+
+/// RegisterHotKey 不区分修饰键排列、大小写和空格。
+pub fn same_hotkey(a: &str, b: &str) -> bool {
+    match (crate::sys::parse_hotkey(a), crate::sys::parse_hotkey(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a.trim().eq_ignore_ascii_case(b.trim()),
     }
 }
 
@@ -686,7 +694,40 @@ impl Config {
     }
     pub fn group_take(&mut self, name: &str, t: &str) { if let Some(g) = self.groups.iter_mut().find(|g| g.name == name) { g.items.retain(|x| x != t); } }
     pub fn kind_of(&self, t: &str) -> Option<u8> { self.kinds.iter().find(|k| k.0 == t).map(|k| k.1) }
-    pub fn apps_key(&self) -> &str { self.hotkeys.iter().find(|h| h.target == ":apps").map(|h| h.keys.as_str()).unwrap_or("") }
+    pub fn apps_key_for(&self, view: Option<u8>) -> &str {
+        self.hotkeys.iter()
+            .find(|h| crate::launcher::parse_apps_cmd(&h.target, &h.args) == Some(view))
+            .map(|h| h.keys.as_str())
+            .unwrap_or("")
+    }
+    pub fn apps_key(&self) -> &str { self.apps_key_for(None) }
+    /// 是否有任意打开应用面板（默认或指定样式）的快捷键绑定了单独的 Win 键
+    pub fn has_win_apps_key(&self) -> bool {
+        self.hotkeys.iter().any(|h| {
+            crate::launcher::parse_apps_cmd(&h.target, &h.args).is_some()
+                && h.keys.trim().eq_ignore_ascii_case("win")
+        })
+    }
+    /// 绑定应用面板快捷键（view=None 为默认样式，Some(v) 为指定样式）；若该按键已绑到其他面板样式则自动迁移避免冲突
+    pub fn custom_uses_key(&self, keys: &str) -> bool {
+        !keys.trim().is_empty() && self.hotkeys.iter().any(|h| {
+            crate::launcher::parse_apps_cmd(&h.target, &h.args).is_none() && same_hotkey(&h.keys, keys)
+        })
+    }
+
+    pub fn set_apps_key(&mut self, view: Option<u8>, keys: &str) {
+        let keys = keys.trim();
+        // 保留配置中其他自定义命令，避免新绑定无法注册或破坏原绑定。
+        if self.custom_uses_key(keys) { return; }
+        self.hotkeys.retain(|h| crate::launcher::parse_apps_cmd(&h.target, &h.args) != Some(view));
+        if !keys.is_empty() {
+            self.hotkeys.retain(|h| {
+                !(crate::launcher::parse_apps_cmd(&h.target, &h.args).is_some()
+                    && same_hotkey(&h.keys, keys))
+            });
+            self.hotkeys.push(Hotkey { keys: keys.into(), target: crate::launcher::apps_target(view), args: String::new() });
+        }
+    }
     /// 记下某个托盘图标常驻或收起
     pub fn set_tray_keep(&mut self, k: &str, on: bool) {
         self.trays.retain(|t| t.0 != k);
@@ -1083,4 +1124,52 @@ mod group_tests {
         assert!(c.pins[0].args.is_empty() && c.pins[0].icon.is_empty() && c.pins[1].icon == "C:\\i.png");
         assert_eq!(Config::parse(&c.text()).pins, c.pins);
     }
+
+    #[test]
+    fn bar_max_any_start_pins_and_apps_hotkeys() {
+        let mut c = Config::default();
+        assert!(!c.bar_max_any);
+        assert_eq!(c.apps_start_pins, 0);
+        c.bar_max_any = true;
+        c.apps_start_pins = 2;
+        c.hotkeys.push(Hotkey { keys: "ctrl+alt+t".into(), target: "wt.exe".into(), args: String::new() });
+        c.set_apps_key(None, "win");
+        c.set_apps_key(Some(6), "alt+space");
+        c.set_apps_key(Some(3), "ctrl+shift+space");
+        assert_eq!(c.apps_key(), "win");
+        assert_eq!(c.apps_key_for(Some(6)), "alt+space");
+        assert_eq!(c.apps_key_for(Some(3)), "ctrl+shift+space");
+        assert!(c.has_win_apps_key());
+
+        // 把 Win 键改绑到开始样式时，自动从默认样式迁移且不影响非应用快捷键
+        c.set_apps_key(Some(3), "win");
+        assert_eq!(c.apps_key(), "");
+        assert_eq!(c.apps_key_for(Some(3)), "win");
+        assert!(c.has_win_apps_key());
+        assert!(c.hotkeys.iter().any(|h| h.target == "wt.exe"));
+
+        // 清除后不再占用 Win 键
+        c.set_apps_key(Some(3), "");
+        assert!(!c.has_win_apps_key());
+
+        // 配置读写往返（含 :apps:search 与越界值回退）
+        let d = Config::parse(&c.text());
+        assert!(d.bar_max_any);
+        assert_eq!(d.apps_start_pins, 2);
+        assert_eq!(d.apps_key_for(Some(6)), "alt+space");
+        assert_eq!(Config::parse("apps_start_pins=9").apps_start_pins, 0);
+        let e = Config::parse("hotkey=alt+space|:apps|search\nhotkey=f12|:apps:full\n");
+        assert_eq!((e.apps_key_for(Some(6)), e.apps_key_for(Some(2))), ("alt+space", "f12"));
+    }
+    #[test]
+    fn apps_key_migrates_equivalent_chords_and_preserves_custom_commands() {
+        let mut c = Config::parse("hotkey=shift+ctrl+space|:apps:search\nhotkey=alt+q|wt.exe\n");
+        c.set_apps_key(Some(3), "ctrl+shift+space");
+        assert_eq!(c.apps_key_for(Some(6)), "");
+        assert_eq!(c.apps_key_for(Some(3)), "ctrl+shift+space");
+        c.set_apps_key(Some(3), "ALT + Q");
+        assert_eq!(c.apps_key_for(Some(3)), "ctrl+shift+space");
+        assert!(c.hotkeys.iter().any(|h| h.target == "wt.exe"));
+    }
+
 }

@@ -15,6 +15,38 @@ use crate::lang::tr;
 pub const KINDS: [&str; 9] = ["kind.ai", "kind.social", "kind.office", "kind.web", "kind.dev", "kind.media", "kind.games", "kind.system", "kind.other"];
 /// 面板样式，与 apps_view 对应
 pub const VIEWS: [&str; 7] = ["view.grid", "view.list", "view.full", "view.start", "view.columns", "view.compact", "view.search"];
+/// 面板样式在配置文件与命令里使用的标识（与 VIEWS 一一对应）
+pub const VIEW_IDS: [&str; 7] = ["grid", "list", "full", "start", "columns", "compact", "search"];
+
+/// 把样式名或编号（0..6）解析成 apps_view 下标
+pub fn parse_apps_view(s: &str) -> Option<u8> {
+    let s = s.trim();
+    if let Some(i) = VIEW_IDS.iter().position(|x| x.eq_ignore_ascii_case(s)) {
+        return Some(i as u8);
+    }
+    s.parse::<u8>().ok().filter(|v| (*v as usize) < VIEWS.len())
+}
+
+/// 解析「:apps」或「:apps:<样式>」（也兼容 target=":apps", args="<样式>"）。
+/// 返回 Some(None) 表示打开默认样式，Some(Some(v)) 表示打开指定样式，None 表示不是应用面板命令
+pub fn parse_apps_cmd(target: &str, args: &str) -> Option<Option<u8>> {
+    if target.eq_ignore_ascii_case(":apps") {
+        let a = args.trim();
+        return if a.is_empty() { Some(None) } else { parse_apps_view(a).map(Some) };
+    }
+    if let Some(rest) = target.strip_prefix(":apps:").or_else(|| target.strip_prefix(":APPS:")) {
+        return parse_apps_view(rest).map(Some);
+    }
+    None
+}
+
+/// 生成写进 config.ini 的目标字符串
+pub fn apps_target(view: Option<u8>) -> String {
+    match view.and_then(|v| VIEW_IDS.get(v as usize)) {
+        Some(id) => format!(":apps:{id}"),
+        None => ":apps".into(),
+    }
+}
 /// 应用面板位置，与 apps_pos 对应
 pub const POSITIONS: [&str; 10] = ["pos.default", "pos.lt", "pos.ct", "pos.rt", "pos.lm", "pos.center", "pos.rm", "pos.lb", "pos.cb", "pos.rb"];
 const TINT: [u32; 9] = [0x7A5AF8, 0x30B94D, 0x0A84FF, 0x32ADE6, 0x5E5CE6, 0xFF375F, 0xFF9F0A, 0x8E8E93, 0x64748B];
@@ -340,6 +372,76 @@ impl Item {
         Item { name, target, tier: d(0), kind: d(1).min(KINDS.len() as u8 - 1), py: py.into(), full: full.into(), exe: exe.into() }
     }
     fn letter(&self) -> char { self.py.chars().next().filter(|c| c.is_ascii_lowercase()).map(|c| c.to_ascii_uppercase()).unwrap_or('#') }
+    fn from_start_pin(p: &crate::startpins::StartPin) -> Item {
+        let id = if p.aumid.is_empty() { p.target.strip_prefix(PREFIX).unwrap_or(&p.target) } else { &p.aumid };
+        Item {
+            name: p.name.clone(),
+            target: p.target.clone(),
+            tier: 0,
+            kind: kind(&p.name, id, &p.target, ""),
+            py: initials(&p.name),
+            full: crate::pinyin::read(&p.name),
+            exe: p.exe.clone(),
+        }
+    }
+}
+
+/// 开始菜单「已固定」区域的单个渲染项
+pub(crate) enum StartPinView<'a> {
+    App(&'a Item),
+    Sys(Item),
+    Dock(&'a crate::dock::Item),
+}
+
+impl<'a> StartPinView<'a> {
+    fn name(&self) -> &str {
+        match self { Self::App(a) => &a.name, Self::Sys(a) => &a.name, Self::Dock(i) => &i.name }
+    }
+    fn lift_key(&self) -> &str {
+        match self { Self::App(a) => &a.target, Self::Sys(a) => &a.target, Self::Dock(i) => &i.target }
+    }
+    fn tip_id(&self) -> &str {
+        match self { Self::App(a) => &a.target, Self::Sys(a) => &a.target, Self::Dock(i) => &i.key }
+    }
+    fn act(&self) -> Act {
+        match self {
+            Self::App(a) => Act::App(a.target.clone()),
+            Self::Sys(a) => Act::App(a.target.clone()),
+            Self::Dock(it) => if it.args.is_empty() { Act::App(it.target.clone()) } else { Act::Launch(it.target.clone(), it.args.clone()) },
+        }
+    }
+}
+
+/// 按设置组装开始菜单「已固定」列表：0 系统开始菜单，1 Dock 固定，2 合并去重
+pub(crate) fn build_start_pins<'a>(
+    mode: u8,
+    sys: &[crate::startpins::StartPin],
+    all: &'a [Item],
+    dock: &[&'a crate::dock::Item],
+    hidden: &[String],
+) -> Vec<StartPinView<'a>> {
+    use std::collections::HashSet;
+    let mut out = vec![];
+    let mut seen_target: HashSet<String> = HashSet::new();
+    if mode != 1 {
+        for sp in sys {
+            if hidden.iter().any(|t| t.eq_ignore_ascii_case(&sp.target)) { continue; }
+            if !seen_target.insert(sp.target.to_lowercase()) { continue; }
+            if let Some(app) = crate::startpins::match_app(sp, all) {
+                out.push(StartPinView::App(app));
+            } else {
+                out.push(StartPinView::Sys(Item::from_start_pin(sp)));
+            }
+        }
+    }
+    if mode != 0 {
+        for &it in dock {
+            // 仅合并已确定相同的启动入口。不同路径、不同参数、同名应用应保留。
+            if mode == 2 && it.args.is_empty() && seen_target.contains(&it.target.to_lowercase()) { continue; }
+            out.push(StartPinView::Dock(it));
+        }
+    }
+    out
 }
 
 /// 带参数、且与另一个入口指向同一程序的，是附属入口（如「听歌识曲」「关于 Java」）
@@ -861,7 +963,7 @@ impl App {
     }
     /// 当前面板是否直接展示「新建分组」入口（有则原地展开输入框，否则退回顶部搜索框）
     pub fn inline_new_here(&self, p: &Popup) -> bool {
-        match self.cfg.apps_view {
+        match self.apps_view_of(p) {
             4 => true,
             3 => p.tab == 0,
             6 => false,
@@ -1543,10 +1645,11 @@ impl App {
         // 这一遍没画到的格子（翻页、滚走了）自动放下
         if !g.dry.get() { self.lift.borrow_mut().iter_mut().for_each(|l| l.hot = false); }
         let mut geo = AppsGeo::default();
+        let view = self.apps_view_of(p);
         let res = if let Some(n) = picking(p) {
             self.apps_pick(g, p, hits, &mut geo, n)
         } else {
-            match self.cfg.apps_view {
+            match view {
                 3 => self.apps_start(g, p, hits, &mut geo),
                 4 => self.apps_split(g, p, hits, &mut geo),
                 6 => self.apps_spot(g, p, hits, &mut geo),
@@ -1560,10 +1663,10 @@ impl App {
         }
         res
     }
-    fn app_room(&self) -> (f32, f32) {
+    fn app_room(&self, view: u8) -> (f32, f32) {
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
         let (mut rw, mut rh) = (sw - 24.0, (sh - self.cfg.bar_top() - self.floor(false) - 48.0).max(300.0));
-        if self.cfg.apps_pos > 0 && self.cfg.apps_view != 2 {
+        if self.cfg.apps_pos > 0 && view != 2 {
             let (l, t, r, b) = self.apps_bounds();
             rw = rw.min((r - l).max(200.0));
             rh = rh.min((b - t).max(300.0));
@@ -1579,9 +1682,10 @@ impl App {
     /// 给分组勾选应用：点一下放进去，再点一下移出来，各种面板样式共用
     fn apps_pick(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, geo: &mut AppsGeo, name: &str) -> (f32, f32, f32) {
         let (mx, my) = p.mouse;
-        let room = self.app_room();
-        let full = self.cfg.apps_view == 2;
-        let (w, h) = if full { ((self.screen.right - self.screen.left) as f32 / self.scale - 2.0 * M, (self.screen.bottom - self.screen.top) as f32 / self.scale - 2.0 * M) } else { (match self.cfg.apps_view { 3 => 640.0, 5 => 340.0, 6 => 620.0, _ => 760.0f32 }.min(room.0), 560.0f32.min(room.1)) };
+        let view = self.apps_view_of(p);
+        let room = self.app_room(view);
+        let full = view == 2;
+        let (w, h) = if full { ((self.screen.right - self.screen.left) as f32 / self.scale - 2.0 * M, (self.screen.bottom - self.screen.top) as f32 / self.scale - 2.0 * M) } else { (match view { 3 => 640.0, 5 => 340.0, 6 => 620.0, _ => 760.0f32 }.min(room.0), 560.0f32.min(room.1)) };
         let pad = if full { (w * 0.12).max(24.0) } else { 20.0 };
         let (x0, iw, y0) = (M + pad, w - 2.0 * pad, M + if full { (h * 0.06).max(self.cfg.bar_top()) } else { 16.0 });
         self.app_search(g, p, hits, geo, R::new(x0, y0, iw - 84.0, 34.0), false);
@@ -1627,7 +1731,7 @@ impl App {
 
     /// 聚焦搜索：只有一个搜索框，输入后向下展开结果；没输入时给出最近使用
     fn apps_spot(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, geo: &mut AppsGeo) -> (f32, f32, f32) {
-        let w = 620.0f32.min(self.app_room().0);
+        let w = 620.0f32.min(self.app_room(6).0);
         self.app_search(g, p, hits, geo, R::new(M + 8.0, M, w - 62.0, 58.0), true);
         self.app_switch(g, p, hits, geo, R::new(M + w - 46.0, M + 13.0, 32.0, 32.0));
         let all = self.apps_all();
@@ -1653,7 +1757,7 @@ impl App {
 
     /// 开始菜单：已固定 + 推荐，或全部应用
     fn apps_start(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, geo: &mut AppsGeo) -> (f32, f32, f32) {
-        let (mw, mh) = self.app_room();
+        let (mw, mh) = self.app_room(3);
         let (w, h) = (640.0f32.min(mw), 690.0f32.min(mh));
         let (mx, my) = p.mouse;
         let dragging = p.apps_drag.as_ref().is_some_and(|d| d.on);
@@ -1724,12 +1828,18 @@ impl App {
         } else {
             geo.own_tab = !self.cfg.groups.is_empty();
             title(&mut y, t!("apps.pinned"), Some((t!("apps.all.go"), 1)), hits);
-            // Dock 上固定的应用，直接用 Dock 已加载的图标
-            let pins: Vec<_> = crate::dock::flat(&self.dock.items).filter(|i| i.k == crate::dock::K::App && i.pinned).collect();
+            // 按设置显示系统原开始菜单固定项、Dock 固定项，或合并两者
+            let sys_pins = if self.cfg.apps_start_pins != 1 { crate::startpins::list() } else { vec![] };
+            let dock_pins: Vec<_> = if self.cfg.apps_start_pins != 0 {
+                crate::dock::flat(&self.dock.items).filter(|i| i.k == crate::dock::K::App && i.pinned).collect()
+            } else {
+                vec![]
+            };
+            let pins = build_start_pins(self.cfg.apps_start_pins, &sys_pins, &all, &dock_pins, &self.cfg.hidden);
             let cw = iw / 6.0;
-            for (i, it) in pins.iter().enumerate() {
+            for (i, pin) in pins.iter().enumerate() {
                 let r = R::new(x0 + (i % 6) as f32 * cw, y + (i / 6) as f32 * 88.0, cw, 88.0);
-                let act = if it.args.is_empty() { Act::App(it.target.clone()) } else { Act::Launch(it.target.clone(), it.args.clone()) };
+                let act = pin.act();
                 let nav_idx = geo.nav.len();
                 if !g.dry.get() {
                     let yt = r.y + p.scroll - top;
@@ -1738,20 +1848,40 @@ impl App {
                 if g.dry.get() || r.y + r.h < top || r.y > bot { continue; }
                 let hov = has && r.has(mx, my);
                 let kb = p.sel == nav_idx + 1;
-                let q = self.app_lift(g, &it.target, r, R::new(r.x + (cw - 40.0) / 2.0, r.y + 11.0, 40.0, 40.0), 14.0, hov || kb);
+                let q = self.app_lift(g, pin.lift_key(), r, R::new(r.x + (cw - 40.0) / 2.0, r.y + 11.0, 40.0, 40.0), 14.0, hov || kb);
                 if kb { g.stroke(r.inset(3.0), 14.0, g.accent, 1.5); }
-                match self.icons.get(&it.icon_key(), if it.icon.is_empty() { &it.target } else { &it.icon }, 0, 96) { Some(b) => g.image(&b, q, 1.0), None => g.fill(q.inset(2.0), 9.0, g.card()) }
+                match pin {
+                    StartPinView::App(a) => self.app_icon(g, a, q, 1.0),
+                    StartPinView::Sys(a) => self.app_icon(g, a, q, 1.0),
+                    StartPinView::Dock(it) => match self.icons.get(&it.icon_key(), if it.icon.is_empty() { &it.target } else { &it.icon }, 0, 96) {
+                        Some(b) => g.image(&b, q, 1.0),
+                        None => g.fill(q.inset(2.0), 9.0, g.card()),
+                    },
+                }
                 let tw = cw - 8.0;
-                g.text(&it.name, R::new(r.x + 4.0, r.y + 56.0, tw, 20.0), 11.5, false, Al::C, g.fg());
-                if hov && g.width(&it.name, 11.5, false) > tw + 0.5 && self.sub.is_none() {
-                    geo.tip = Some((r, it.name.clone(), format!("pin:{}:{}", it.key, i)));
+                let name = pin.name();
+                g.text(name, R::new(r.x + 4.0, r.y + 56.0, tw, 20.0), 11.5, false, Al::C, g.fg());
+                if hov && g.width(name, 11.5, false) > tw + 0.5 && self.sub.is_none() {
+                    geo.tip = Some((r, name.into(), format!("pin:{}:{i}", pin.tip_id())));
                 }
                 let t = r.y.max(top);
                 let vis = R::new(r.x, t, r.w, (r.y + r.h).min(bot) - t);
                 hits.push((vis, act));
             }
             y += pins.len().div_ceil(6) as f32 * 88.0;
-            if pins.is_empty() { g.text(t!("apps.pin.hint"), R::new(x0, y, iw, 40.0), 12.5, false, Al::C, g.fg2()); y += 44.0; }
+            if pins.is_empty() {
+                let hint = if self.cfg.apps_start_pins != 1 && crate::startpins::loading() {
+                    t!("apps.loading")
+                } else if self.cfg.apps_start_pins != 1 && crate::startpins::failed() {
+                    t!("apps.pin.start.failed")
+                } else if self.cfg.apps_start_pins == 0 {
+                    t!("apps.pin.start.empty")
+                } else {
+                    t!("apps.pin.hint")
+                };
+                g.text(hint, R::new(x0, y, iw, 40.0), 12.5, false, Al::C, g.fg2());
+                y += 44.0;
+            }
             y += 8.0;
             let gs = sections(&all, "", 4, &self.cfg, &self.used, now());
             if !gs.is_empty() {
@@ -1797,7 +1927,7 @@ impl App {
 
     /// 分栏：左侧分类，右侧应用
     fn apps_split(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, geo: &mut AppsGeo) -> (f32, f32, f32) {
-        let (mw, mh) = self.app_room();
+        let (mw, mh) = self.app_room(4);
         let (w, h, side) = (760.0f32.min(mw), 560.0f32.min(mh), 172.0);
         let (mx, my) = p.mouse;
         let dragging = p.apps_drag.as_ref().is_some_and(|d| d.on);
@@ -1935,11 +2065,12 @@ impl App {
         let (mx, my) = p.mouse;
         let dragging = p.apps_drag.as_ref().is_some_and(|d| d.on);
         let mut c = self.cfg.o;
-        let slim = c.apps_view == 5;
+        let view = self.apps_view_of(p);
+        let slim = view == 5;
         if slim { (c.apps_w, c.apps_h) = (340.0, 620.0); }
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
-        let (full, rows) = (c.apps_view == 2, c.apps_view == 1 || slim);
-        let room = self.app_room();
+        let (full, rows) = (view == 2, view == 1 || slim);
+        let room = self.app_room(view);
         let (w, h) = if full { (sw - 2.0 * M, sh - 2.0 * M) } else { (c.apps_w.min(room.0), c.apps_h.min(room.1)) };
         // 全屏时点空白处关闭
         if full { hits.push((R::new(0.0, 0.0, sw, sh), Act::Keys(vec![]))); }
@@ -2345,4 +2476,100 @@ mod tests {
         assert_eq!(rename_scroll_nudge(R::new(20.0, 50.0, 720.0, 30.0), vp), Some(-12.0));
         assert_eq!(rename_scroll_nudge(R::new(20.0, 505.0, 720.0, 30.0), vp), Some(17.0));
     }
+
+    #[test]
+    fn apps_cmd_and_view_parse() {
+        assert_eq!(parse_apps_cmd(":apps", ""), Some(None));
+        assert_eq!(parse_apps_cmd(":apps", "search"), Some(Some(6)));
+        assert_eq!(parse_apps_cmd(":apps:start", ""), Some(Some(3)));
+        assert_eq!(parse_apps_cmd(":apps:full", ""), Some(Some(2)));
+        assert_eq!(parse_apps_cmd(":apps:columns", ""), Some(Some(4)));
+        assert_eq!(parse_apps_cmd(":apps:3", ""), Some(Some(3)));
+        assert_eq!(parse_apps_cmd(":apps:unknown", ""), None);
+        assert_eq!(parse_apps_cmd(":settings", ""), None);
+        assert_eq!(apps_target(None), ":apps");
+        for (i, id) in VIEW_IDS.iter().enumerate() {
+            let t = apps_target(Some(i as u8));
+            assert_eq!(t, format!(":apps:{id}"));
+            assert_eq!(parse_apps_cmd(&t, ""), Some(Some(i as u8)));
+        }
+    }
+
+    #[test]
+    fn start_pins_modes_and_dedup() {
+        use crate::dock::{Item as DockItem, K};
+        use crate::startpins::StartPin;
+        let all = vec![
+            it("Edge", "MSEdge", "C:\\Program Files\\Edge\\msedge.exe", ""),
+            it("Terminal", "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", "", ""),
+        ];
+        let sys = vec![
+            StartPin { name: "Edge".into(), target: "C:\\Program Files\\Edge\\msedge.exe".into(), aumid: String::new(), exe: "msedge".into() },
+            StartPin { name: "Terminal".into(), target: "shell:AppsFolder\\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into(), aumid: "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into(), exe: String::new() },
+            StartPin { name: "MyTool".into(), target: "D:\\Tools\\mytool.exe".into(), aumid: String::new(), exe: "mytool".into() },
+        ];
+        let dock_edge = DockItem {
+            key: "msedge.exe".into(), name: "Microsoft Edge".into(), k: K::App,
+            target: "C:\\Program Files\\Edge\\msedge.exe".into(), args: String::new(),
+            icon: String::new(), exe: "C:\\Program Files\\Edge\\msedge.exe".into(), aumid: String::new(),
+            pinned: true, tray: false, group: String::new(), wins: vec![], kids: vec![],
+        };
+        let dock_pwa = DockItem {
+            key: "pwa-1".into(), name: "Web Mail".into(), k: K::App,
+            target: "D:\\Tools\\mytool.exe".into(), args: "--app-id=abc".into(),
+            icon: String::new(), exe: "D:\\Tools\\mytool.exe".into(), aumid: String::new(),
+            pinned: true, tray: false, group: String::new(), wins: vec![], kids: vec![],
+        };
+        let dock_code = DockItem {
+            key: "code.exe".into(), name: "VS Code".into(), k: K::App,
+            target: "C:\\Apps\\Code.exe".into(), args: String::new(),
+            icon: String::new(), exe: "C:\\Apps\\Code.exe".into(), aumid: String::new(),
+            pinned: true, tray: false, group: String::new(), wins: vec![], kids: vec![],
+        };
+        let dock = vec![&dock_edge, &dock_pwa, &dock_code];
+
+        // 模式 0：仅系统开始菜单（只有完全相同的入口复用 AppsFolder）。
+        let v0 = build_start_pins(0, &sys, &all, &dock, &[]);
+        assert_eq!(v0.len(), 3);
+        assert!(matches!(v0[0], StartPinView::Sys(ref a) if a.name == "Edge"));
+        assert!(matches!(v0[1], StartPinView::App(a) if a.name == "Terminal"));
+        assert!(matches!(v0[2], StartPinView::Sys(ref a) if a.name == "MyTool"));
+
+        // 模式 1：仅 Dock 固定
+        let v1 = build_start_pins(1, &sys, &all, &dock, &[]);
+        assert_eq!(v1.len(), 3);
+        assert!(v1.iter().all(|x| matches!(x, StartPinView::Dock(_))));
+
+        // 模式 2：合并去重（Dock 的 Edge 被去重；带参数的同目标快捷方式不被误去重；VS Code 保留）
+        let v2 = build_start_pins(2, &sys, &all, &dock, &[]);
+        assert_eq!(v2.len(), 5);
+        assert!(matches!(v2[3], StartPinView::Dock(d) if d.name == "Web Mail"));
+        assert!(matches!(v2[4], StartPinView::Dock(d) if d.name == "VS Code"));
+
+        // 隐藏项会被跳过
+        let v_hide = build_start_pins(0, &sys, &all, &dock, &["D:\\Tools\\mytool.exe".into()]);
+        assert_eq!(v_hide.len(), 2);
+    }
+    #[test]
+    fn distinct_start_shortcuts_are_preserved() {
+        use crate::startpins::StartPin;
+        let all = vec![it("Edge", "MSEdge", "C:\\Edge\\msedge.exe", "")];
+        let pin = |target: &str| StartPin {
+            name: "Edge".into(), target: target.into(), aumid: "MSEdge".into(), exe: "msedge".into()
+        };
+        let sys = vec![pin("C:\\work.lnk"), pin("C:\\personal.lnk")];
+        let dock = crate::dock::Item {
+            key: "MSEdge".into(), name: "Edge".into(), k: crate::dock::K::App,
+            target: "C:\\work.lnk".into(), args: "--profile-directory=Other".into(),
+            icon: String::new(), exe: "C:\\Edge\\msedge.exe".into(), aumid: "MSEdge".into(),
+            pinned: true, tray: false, group: String::new(), wins: vec![], kids: vec![],
+        };
+        let dock_items = [&dock];
+        let pins = build_start_pins(2, &sys, &all, &dock_items, &[]);
+        assert_eq!(pins.len(), 3);
+        assert!(matches!(pins[0].act(), Act::App(t) if t == sys[0].target));
+        assert!(matches!(pins[1].act(), Act::App(t) if t == sys[1].target));
+        assert!(matches!(pins[2].act(), Act::Launch(t, a) if t == dock.target && a == dock.args));
+    }
+
 }

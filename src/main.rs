@@ -56,6 +56,7 @@ mod shot;
 mod sys;
 mod taskbar;
 mod tile;
+mod startpins;
 mod store;
 mod update;
 mod user;
@@ -150,6 +151,8 @@ pub const NOTE_AWAY: usize = 60;
 pub const NOTE_HOT: usize = 41;
 /// 图标插件的图片解好了，见 iconset.rs
 pub const NOTE_ICONSET: usize = 61;
+/// 系统开始菜单固定项读取完成，见 startpins.rs
+pub const NOTE_START_PINS: usize = 62;
 pub const GLASS_CLASS: PCWSTR = w!("DeskGlazeGlass");
 pub const SURF_CLASS: PCWSTR = w!("DeskGlazeSurface");
 pub const CTL_CLASS: PCWSTR = w!("DeskGlazeCtl");

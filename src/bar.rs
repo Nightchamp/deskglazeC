@@ -597,7 +597,7 @@ impl App {
                             if list { continue; }
                             let state = it.wins.iter().filter_map(|h| tk.get(h)).find(|t| t.state != 0);
                             if let Some(t) = state { gauge(g, q, t, apart.then_some(&mut runs)); }
-                            else if !it.wins.is_empty() { mark(g, &c, if c.dot_style == 0 { 2 } else { c.dot_style }, (x + p.w / 2.0, y + bh - 3.4), p.w - 14.0, on, false, true); }
+                            else if !it.wins.is_empty() { mark(g, &c, if c.dot_style == 0 { 2 } else { c.dot_style }, (x + p.w / 2.0, y + bh - 3.4), p.w - 14.0, on, false, true, it.wins.len()); }
                         }
                         D::Win(i, hw) => {
                             let it = self.dock.items[*i].of(*hw);
@@ -613,7 +613,7 @@ impl App {
                             }
                             if wide { g.text(self.wins.iter().find(|w| w.hwnd == *hw).map(|w| w.title.as_str()).unwrap_or(&it.name), R::new(ir.x + n + 7.0, y, p.w - n - 25.0, bh), f - 0.5, false, Al::L, fg); }
                             if let Some(t) = tk.get(hw).filter(|t| t.state != 0) { gauge(g, q, t, apart.then_some(&mut runs)); }
-                            else if on { mark(g, &c, if c.dot_style == 0 { 3 } else { c.dot_style }, (x + p.w / 2.0, y + bh - 3.4), p.w - 14.0, true, false, true); }
+                            else if on { mark(g, &c, if c.dot_style == 0 { 3 } else { c.dot_style }, (x + p.w / 2.0, y + bh - 3.4), p.w - 14.0, true, false, true, 1); }
                         }
                         D::Ime => {
                             let n = c.bar_icon + 1.0;
@@ -1266,18 +1266,75 @@ fn gauge(g: &Gfx, q: R, t: &tray::Task, apart: Option<&mut Vec<R>>) {
     if let Some(v) = apart.filter(|_| t.state == 1) { return v.push(b); }
     g.fill(R { x: b.x + b.w * at, w: b.w * k, ..b }, 1.3, match t.state { 4 => rgba(0xFF453A, 1.0), 8 => rgba(0xFFD60A, 1.0), _ => rgba(0x32D74B, 1.0) });
 }
-/// 运行指示。style：1 圆点 2 短线 3 长条 4 方块 5 无；wide 是长条的长度，side 为真时竖着画
-pub fn mark(g: &Gfx, o: &crate::config::Opts, style: u8, (x, y): (f32, f32), wide: f32, on: bool, side: bool, bar: bool) {
+/// 计算多窗口运行指示的几何布局：(个数, 单项沿主轴长, 单项垂直厚度, 相邻中心间距)。返回 None 表示不绘制
+pub(crate) fn mark_layout(style: u8, wide: f32, on: bool, count: usize) -> Option<(usize, f32, f32, f32)> {
+    let n = count.clamp(1, 3);
+    let span = wide.max(12.0);
+    match style {
+        1 => {
+            if n == 1 {
+                let d = if on { 4.4 } else { 3.8 };
+                Some((1, d, d, 0.0))
+            } else {
+                let d: f32 = if on { 4.0 } else { 3.5 };
+                let step = (d + 3.0).min(span / n as f32);
+                let d = d.min((step - 1.6).max(2.4));
+                Some((n, d, d, step))
+            }
+        }
+        2 => {
+            if n == 1 {
+                Some((1, if on { 15.0 } else { 6.0 }, 2.6, 0.0))
+            } else {
+                let gap = 2.5;
+                let target = if on {
+                    (if n == 2 { 19.0f32 } else { 22.0 }).min(span)
+                } else {
+                    ((if n == 2 { 5.5f32 } else { 4.5 }) * n as f32 + gap * (n - 1) as f32).min(span)
+                };
+                let seg = ((target - gap * (n - 1) as f32) / n as f32).max(2.5);
+                Some((n, seg, 2.6, seg + gap))
+            }
+        }
+        3 => {
+            if n == 1 {
+                Some((1, if on { wide } else { wide * 0.55 }, 2.6, 0.0))
+            } else {
+                let gap = 2.8;
+                let total = (if on { wide } else { wide * 0.65 }).max(12.0);
+                let seg = ((total - gap * (n - 1) as f32) / n as f32).max(2.5);
+                Some((n, seg, 2.6, seg + gap))
+            }
+        }
+        4 => {
+            if n == 1 {
+                let s = if on { 5.0 } else { 4.0 };
+                Some((1, s, s, 0.0))
+            } else {
+                let s: f32 = if on { 4.2 } else { 3.5 };
+                let step = (s + 2.8).min(span / n as f32);
+                let s = s.min((step - 1.8).max(2.2));
+                Some((n, s, s, step))
+            }
+        }
+        _ => None,
+    }
+}
+/// 运行指示。style：1 圆点 2 短线 3 长条 4 方块 5 无；wide 是长条的长度，side 为真时竖着画，count 为窗口数（多窗口最多画 3 个）
+#[allow(clippy::too_many_arguments)]
+pub fn mark(g: &Gfx, o: &crate::config::Opts, style: u8, (x, y): (f32, f32), wide: f32, on: bool, side: bool, bar: bool, count: usize) {
+    let Some((n, w, h, step)) = mark_layout(style, wide, on, count) else { return };
     let c = match (on, o.dot_accent || (bar && o.dot_style == 0)) { (true, true) => g.accent, (true, false) => g.fg(), _ => g.fg2() };
-    let (w, h) = match style {
-        1 => { let k = if on { 2.2 } else { 1.9 }; return g.circle(x, y, k, c); }
-        2 => (if on { 15.0 } else { 6.0 }, 2.6),
-        3 => (if on { wide } else { wide * 0.55 }, 2.6),
-        4 => (if on { 5.0 } else { 4.0 }, if on { 5.0 } else { 4.0 }),
-        _ => return,
-    };
-    let (w, h) = if side { (h, w) } else { (w, h) };
-    g.fill(R::new(x - w / 2.0, y - h / 2.0, w, h), if style == 4 { 1.0 } else { 1.3 }, c);
+    let (rw, rh) = if side { (h, w) } else { (w, h) };
+    for i in 0..n {
+        let off = (i as f32 - (n - 1) as f32 * 0.5) * step;
+        let (cx, cy) = if side { (x, y + off) } else { (x + off, y) };
+        if style == 1 {
+            g.circle(cx, cy, w * 0.5, c);
+        } else {
+            g.fill(R::new(cx - rw / 2.0, cy - rh / 2.0, rw, rh), if style == 4 { 1.0 } else { 1.3 }, c);
+        }
+    }
 }
 
 /// 自绘标志：四格圆角方块
@@ -1461,6 +1518,38 @@ mod tests {
             assert_eq!(bar_hide_to(true, true, mode, true, false, false), 1.0);
             assert_eq!(bar_hide_to(true, true, mode, true, true, false), 0.0);
             assert_eq!(bar_hide_to(true, true, mode, true, false, true), 0.0);
+        }
+    }
+
+    #[test]
+    fn mark_layout_counts() {
+        use super::mark_layout;
+        // 样式 5（无）不绘制；单窗口保持原有精确尺寸
+        assert_eq!(mark_layout(5, 24.0, true, 2), None);
+        assert_eq!(mark_layout(1, 24.0, true, 1), Some((1, 4.4, 4.4, 0.0)));
+        assert_eq!(mark_layout(1, 24.0, false, 1), Some((1, 3.8, 3.8, 0.0)));
+        assert_eq!(mark_layout(2, 24.0, true, 1), Some((1, 15.0, 2.6, 0.0)));
+        assert_eq!(mark_layout(2, 24.0, false, 1), Some((1, 6.0, 2.6, 0.0)));
+        assert_eq!(mark_layout(3, 24.0, true, 1), Some((1, 24.0, 2.6, 0.0)));
+        assert_eq!(mark_layout(4, 24.0, true, 1), Some((1, 5.0, 5.0, 0.0)));
+
+        // 多窗口按数量画 2~3 个，超过 3 个封顶为 3，不重叠且不超出图标宽度
+        for style in 1..=4u8 {
+            for wide in [14.0f32, 24.0, 36.0] {
+                for on in [false, true] {
+                    let (n2, w2, h2, step2) = mark_layout(style, wide, on, 2).unwrap();
+                    let (n3, w3, h3, step3) = mark_layout(style, wide, on, 3).unwrap();
+                    let cap = mark_layout(style, wide, on, 7).unwrap();
+                    assert_eq!((n2, n3, cap.0), (2, 3, 3));
+                    assert_eq!(cap, (n3, w3, h3, step3));
+                    assert!(w2 > 0.0 && h2 > 0.0 && step2 > w2, "style={style} wide={wide} on={on}: w2={w2} step2={step2}");
+                    assert!(w3 > 0.0 && h3 > 0.0 && step3 > w3, "style={style} wide={wide} on={on}: w3={w3} step3={step3}");
+                    let span2 = step2 * (n2 - 1) as f32 + w2;
+                    let span3 = step3 * (n3 - 1) as f32 + w3;
+                    assert!(span2 <= wide.max(12.0) + 0.5, "style={style} wide={wide}: span2={span2}");
+                    assert!(span3 <= wide.max(12.0) + 0.5, "style={style} wide={wide}: span3={span3}");
+                }
+            }
         }
     }
 }

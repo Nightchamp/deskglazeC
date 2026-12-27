@@ -466,13 +466,13 @@ fn shield_covers(id: isize, b: Box4) -> bool {
     let st = SHIELD.lock().unwrap();
     st.target == id && st.visible && st.until.is_some() && rect_covers(st.rect, b)
 }
-fn shield_take(id: isize) -> bool {
+fn shield_take(id: isize) -> Option<u64> {
     let mut st = SHIELD.lock().unwrap();
-    if st.target == id && st.visible && st.until.is_some() {
+    if st.target == id && st.visible && st.gen == st.shown_gen && st.until.is_some_and(|u| Instant::now() < u) {
         st.until = Some(Instant::now() + SHIELD_PLAY);
-        true
+        Some(st.shown_gen)
     } else {
-        false
+        None
     }
 }
 fn send_shield(sh: isize, msg: u32, sync: bool, ms: u32, wp: usize, lp: isize) -> bool {
@@ -495,16 +495,27 @@ fn shield_drop(st: &mut ShieldState) -> (isize, bool, u64) {
     st.until = None;
     (st.hwnd, st.visible, st.shown_gen)
 }
-fn shield_down(id: isize, sync: bool) {
+fn shield_down(id: isize, sync: bool) { let _ = shield_down_for(id, None, sync); }
+/// 已接手的动画只撤自己的那一代遮罩；不能撤掉另一段动画后来铺好的遮罩。
+fn shield_down_for(id: isize, generation: Option<u64>, sync: bool) -> bool {
     let (sh, need_hide, shown_gen) = {
         let mut st = SHIELD.lock().unwrap();
-        if id != 0 && st.target != id { return; }
-        shield_drop(&mut st)
+        if let Some(g) = generation {
+            if !st.visible || st.shown_gen != g { return true; }
+            // 可能已失效、正等眼线程收起；只重发旧代隐藏，不作废新的待显示遮罩。
+            if st.target == id && st.gen == g { shield_drop(&mut st) } else { (st.hwnd, true, g) }
+        } else {
+            if id != 0 && st.target != id { return true; }
+            shield_drop(&mut st)
+        }
     };
-    if need_hide {
-        let (wp, lp) = if sync { (0, 0) } else { (shown_gen as usize, 1) };
-        send_shield(sh, WM_SHIELD_HIDE, sync, 100, wp, lp);
+    if !need_hide { return true; }
+    let ok = send_shield(sh, WM_SHIELD_HIDE, sync, 100, shown_gen as usize, 1);
+    if sync && !ok {
+        // 同步询问失败也交给眼线程兜底；代号仍然匹配才收起。
+        let _ = send_shield(sh, WM_SHIELD_HIDE, false, 100, shown_gen as usize, 1);
     }
+    ok
 }
 fn shield_tick() -> bool {
     // 判断到期和失效在同一把锁里，免得撤掉别的线程刚续期的遮罩
@@ -519,9 +530,19 @@ fn shield_tick() -> bool {
     if need_hide { send_shield(sh, WM_SHIELD_HIDE, false, 100, shown_gen as usize, 1); }
     false
 }
-struct ShieldGuard(isize, bool);
+struct ShieldGuard(isize, Option<u64>);
+impl ShieldGuard {
+    fn release(&mut self) -> bool {
+        if let Some(g) = self.1 {
+            // 超时时留着代号，析构再兜底；不会误撤更新的遮罩。
+            if !shield_down_for(self.0, Some(g), true) { return false; }
+            self.1 = None;
+        }
+        true
+    }
+}
 impl Drop for ShieldGuard {
-    fn drop(&mut self) { if self.1 { shield_down(self.0, true); } }
+    fn drop(&mut self) { let _ = self.release(); }
 }
 fn expected_rect(h: HWND) -> Option<RECT> {
     unsafe {
@@ -2022,6 +2043,19 @@ const LINGER: Duration = Duration::from_millis(50);
 /// 应用一直没空也不再等
 const LINGER_MAX: Duration = Duration::from_millis(180);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TailAct { Keep, Unmask, Finish }
+/// 最后一帧先盖住真窗口，撤背景遮罩并合成，然后至少再画一帧才撤动画替身。
+fn tail_action(el: Duration, frames: u32, alone: bool, shielded: bool, awake: impl FnOnce() -> bool) -> TailAct {
+    if el < LINGER_MAX && !(el >= LINGER && frames >= 3 && alone && awake()) {
+        TailAct::Keep
+    } else if shielded {
+        TailAct::Unmask
+    } else {
+        TailAct::Finish
+    }
+}
+
 /// 一次动画要多少毫秒
 fn span(back: bool) -> f32 { (if back { 400.0 } else { 430.0 }) * 100.0 / SPEED.load(Ordering::Relaxed).clamp(50, 200) as f32 }
 
@@ -2074,8 +2108,20 @@ impl Flight {
         if self.pause { self.last = None; return; }
         if let Some((at, n)) = &mut self.tail {
             *n += 1;
-            let el = at.elapsed();
-            if el >= LINGER_MAX || el >= LINGER && *n >= 3 && alone && awake(self.h, 1) { self.dead = true; }
+            match tail_action(at.elapsed(), *n, alone, self.shielded, || awake(self.h, 1)) {
+                TailAct::Keep => {}
+                TailAct::Unmask => {
+                    // 此刻上一帧完整的动画替身仍在屏幕上。先撤旧背景，等合成，再画一帧完整替身。
+                    // 否则 paint 会先清掉替身，而 reap 到提交之后才撤背景，可能露出一帧旧背景。
+                    let released = self.hold.as_mut().is_none_or(|h| h.shield.release());
+                    // 眼线程偶发忙碌时让最后一帧继续盖住；有上限，不能因遮罩不应答卡死展开。
+                    if released || at.elapsed() >= LINGER_MAX + Duration::from_millis(100) {
+                        self.shielded = false;
+                        unsafe { let _ = DwmFlush(); }
+                    }
+                }
+                TailAct::Finish => self.dead = true,
+            }
             return;
         }
         let dt = self.last.map_or(0.0, |l| now.saturating_duration_since(l).as_secs_f32());
@@ -2290,9 +2336,8 @@ impl Fx {
                 let Some(b) = frame(h) else { fail("取不到窗口边框"); f.dead = true; continue };
                 f.b = b;
                 if f.shielded && !shield_covers(id, b) {
-                    shield_down(id, true);
+                    if let Some(h) = &mut f.hold { let _ = h.shield.release(); }
                     f.shielded = false;
-                    if let Some(h) = &mut f.hold { h.shield.1 = false; }
                 }
                 f.rad = Self::radius(h);
                 if !veiled(h) {
@@ -2598,18 +2643,22 @@ impl Fx {
             return skip(c, "关不掉系统动画");
         }
         let q = Quiet(h);
-        let mut shielded = if open { shield_take(id) } else { false };
+        let mut shield_gen = if open { shield_take(id) } else { None };
         if !open {
             if !faded && !stripper(h) { faded = fade(h, true); }
             // 背景遮罩是给藏不住、或者会自己改回透明度的窗口兜底的。有画面在飞时拍遮罩会把它们拍进去：
             // 藏得住的就不铺；非铺不可的，先让在飞的落地
             if (needs_shield(h) || !faded) && (!faded || self.flights.is_empty()) {
                 self.rush()?;
-                shielded = shield_up(id);
+                if shield_up(id) { shield_gen = shield_take(id); }
             }
-            if !faded && !shielded { return skip(c, "藏不住：窗口自带透明效果或权限更高"); }
         }
-        let shield = ShieldGuard(id, shielded);
+        let shielded = shield_gen.is_some();
+        if !faded && !shielded {
+            shield_down(id, false);
+            return skip(c, "藏不住：窗口自带透明效果或权限更高");
+        }
+        let shield = ShieldGuard(id, shield_gen);
         *done = true;
         let (was, asked) = unsafe { (GetForegroundWindow(), GetTickCount()) };
         plain(c);
@@ -2617,7 +2666,7 @@ impl Fx {
         let mut f = Flight::new(h, Cap::blank(h), Box4 { l: 0.0, t: 0.0, r: 1.0, b: 1.0 }, s, 0.0, true);
         (f.shielded, f.faded) = (shielded, faded);
         f.wait = Some(Wait { since: Instant::now(), seen: None, tried: None, src: h, kind: if open { "打开" } else { "还原" }, coming: None, was: (!open).then_some(was), asked });
-        // 真窗口的恢复交给画面：播完时先恢复它，画面再盖一会儿才撤，最后撤遮罩
+        // 真窗口的恢复交给画面：播完时先恢复它，画面仍盖着时撤背景遮罩，再撤动画替身
         f.hold = Some(Hold { fade: Some(fd), shield, _quiet: q });
         self.launch(f);
         Ok(())
@@ -2856,6 +2905,20 @@ mod tests {
         assert_eq!(hold_action(false, false, false, false, LATE), HoldAct::LateVeil);
         assert_eq!(hold_action(false, false, false, false, LATE + 1), HoldAct::Skip);
         assert_eq!(hold_action(false, false, false, true, 0), HoldAct::Skip);
+    }
+    #[test]
+    fn tail_handoff_keeps_final_frame_while_unmasking() {
+        assert_eq!(tail_action(LINGER, 2, true, true, || true), TailAct::Keep);
+        assert_eq!(tail_action(LINGER, 3, true, true, || false), TailAct::Keep);
+        assert_eq!(tail_action(LINGER, 3, true, true, || true), TailAct::Unmask);
+        assert_eq!(tail_action(LINGER, 4, true, false, || true), TailAct::Finish);
+    }
+    #[test]
+    fn tail_handoff_timeout_and_unshielded() {
+        assert_eq!(tail_action(LINGER, 3, false, true, || panic!("不阻塞其他画面")), TailAct::Keep);
+        assert_eq!(tail_action(LINGER_MAX, 0, false, true, || panic!("到期不问窗口")), TailAct::Unmask);
+        assert_eq!(tail_action(LINGER_MAX, 1, false, false, || panic!("到期不问窗口")), TailAct::Finish);
+        assert_eq!(tail_action(LINGER, 3, true, false, || true), TailAct::Finish);
     }
     #[test]
     fn shield_rect_cover() {

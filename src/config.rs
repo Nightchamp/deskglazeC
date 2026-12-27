@@ -321,6 +321,14 @@ impl Default for Config {
     }
 }
 
+/// RegisterHotKey 不区分修饰键排列、大小写和空格。
+pub fn same_hotkey(a: &str, b: &str) -> bool {
+    match (crate::sys::parse_hotkey(a), crate::sys::parse_hotkey(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a.trim().eq_ignore_ascii_case(b.trim()),
+    }
+}
+
 impl Config {
     pub fn view_bar_opts(&self, id: &str) -> Opts {
         Opts { no_bar: !self.on_screen(id).0, ..self.o }
@@ -701,13 +709,21 @@ impl Config {
         })
     }
     /// 绑定应用面板快捷键（view=None 为默认样式，Some(v) 为指定样式）；若该按键已绑到其他面板样式则自动迁移避免冲突
+    pub fn custom_uses_key(&self, keys: &str) -> bool {
+        !keys.trim().is_empty() && self.hotkeys.iter().any(|h| {
+            crate::launcher::parse_apps_cmd(&h.target, &h.args).is_none() && same_hotkey(&h.keys, keys)
+        })
+    }
+
     pub fn set_apps_key(&mut self, view: Option<u8>, keys: &str) {
         let keys = keys.trim();
+        // 保留配置中其他自定义命令，避免新绑定无法注册或破坏原绑定。
+        if self.custom_uses_key(keys) { return; }
         self.hotkeys.retain(|h| crate::launcher::parse_apps_cmd(&h.target, &h.args) != Some(view));
         if !keys.is_empty() {
             self.hotkeys.retain(|h| {
                 !(crate::launcher::parse_apps_cmd(&h.target, &h.args).is_some()
-                    && h.keys.trim().eq_ignore_ascii_case(keys))
+                    && same_hotkey(&h.keys, keys))
             });
             self.hotkeys.push(Hotkey { keys: keys.into(), target: crate::launcher::apps_target(view), args: String::new() });
         }
@@ -1145,4 +1161,15 @@ mod group_tests {
         let e = Config::parse("hotkey=alt+space|:apps|search\nhotkey=f12|:apps:full\n");
         assert_eq!((e.apps_key_for(Some(6)), e.apps_key_for(Some(2))), ("alt+space", "f12"));
     }
+    #[test]
+    fn apps_key_migrates_equivalent_chords_and_preserves_custom_commands() {
+        let mut c = Config::parse("hotkey=shift+ctrl+space|:apps:search\nhotkey=alt+q|wt.exe\n");
+        c.set_apps_key(Some(3), "ctrl+shift+space");
+        assert_eq!(c.apps_key_for(Some(6)), "");
+        assert_eq!(c.apps_key_for(Some(3)), "ctrl+shift+space");
+        c.set_apps_key(Some(3), "ALT + Q");
+        assert_eq!(c.apps_key_for(Some(3)), "ctrl+shift+space");
+        assert!(c.hotkeys.iter().any(|h| h.target == "wt.exe"));
+    }
+
 }

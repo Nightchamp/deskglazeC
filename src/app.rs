@@ -523,10 +523,10 @@ fn can_raise_panel(kind: &Kind, view_full: bool) -> bool {
 }
 
 /// 窗口是否达到触发顶栏/底栏「窗口最大化时」外观的条件（最大化或紧贴栏边且宽于屏幕 95%）
-pub(crate) fn bar_over_match(r: RECT, s: RECT, low: bool, bh: i32, vis: bool, here: bool, zoomed: bool) -> bool {
+pub(crate) fn bar_over_match(r: RECT, s: RECT, low: bool, bh: i32, vis: bool, here: bool, zoomed: bool, desktop_visible: impl FnOnce() -> bool) -> bool {
     if !vis || !here { return false; }
     let edge = if low { s.bottom - bh } else { s.top + bh };
-    zoomed || (if low { r.bottom >= edge - 2 } else { r.top <= edge + 2 } && r.right - r.left >= (s.right - s.left) * 95 / 100)
+    (zoomed || (if low { r.bottom >= edge - 2 } else { r.top <= edge + 2 } && r.right - r.left >= (s.right - s.left) * 95 / 100)) && desktop_visible()
 }
 
 /// 新提顶的窗口，或定时检查时确实遮住感应条的窗口（后者只影响该屏）。
@@ -1338,7 +1338,7 @@ impl App {
             let s = self.screen;
             let (low, bh) = (self.cfg.low(), (self.cfg.bar_total() * self.scale).round() as i32);
             let edge = if low { s.bottom - bh } else { s.top + bh };
-            let check = |hwnd_id: isize, check_cloak: bool| -> Option<RECT> {
+            let check = |hwnd_id: isize| -> Option<RECT> {
                 if hwnd_id == 0 { return None; }
                 let (h, mut r) = (tasks::hw(hwnd_id), RECT::default());
                 let (vis, zoomed) = unsafe {
@@ -1346,7 +1346,7 @@ impl App {
                     (IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool(), IsZoomed(h).as_bool())
                 };
                 let here = view::mon_of(hwnd_id) == self.mon;
-                if bar_over_match(r, s, low, bh, vis, here, zoomed) && (!check_cloak || tasks::cloaked(h) == 0) {
+                if bar_over_match(r, s, low, bh, vis, here, zoomed, || !self.cfg.bar_max_any || tasks::cloaked(h) == 0) {
                     Some(r)
                 } else {
                     None
@@ -1355,13 +1355,14 @@ impl App {
             let f = self.front();
             // 点了桌面、打开了开始菜单：看它们后面的窗口，否则没有最大化的窗口顶栏也会变色
             let f = if f != 0 && view::is_shell(&tasks::class_of(tasks::hw(f))) { self.recent() } else { f };
-            let mut hit = check(f, false);
+            // 背景模式下，前台候选也可能来自 recent()，不能绕过桌面可见性检查。
+            let mut hit = check(f);
             if hit.is_none() && self.cfg.bar_max_any {
                 // 按最近使用顺序优先检查同屏、当前虚拟桌面可见且未最小化的最大化窗口
                 hit = self.mru.iter().copied()
                     .filter(|h| *h != f && self.wins.iter().any(|w| w.hwnd == *h))
                     .chain(self.wins.iter().map(|w| w.hwnd).filter(|h| *h != f && !self.mru.contains(h)))
-                    .find_map(|h| check(h, true));
+                    .find_map(check);
             }
             if let Some(r) = hit {
                 // 跟随颜色：取顶栏正下方一行；取不到时沿用上次
@@ -2414,14 +2415,16 @@ mod tests {
         let r = |left, top, right, bottom| RECT { left, top, right, bottom };
         let scr = r(0, 0, 1920, 1080);
         // 顶栏（low=false, bh=32）：最大化、宽屏贴顶命中；普通小窗、未贴顶、不可见、异屏不命中
-        assert!(super::bar_over_match(r(100, 100, 800, 600), scr, false, 32, true, true, true));
-        assert!(super::bar_over_match(r(0, 32, 1920, 1080), scr, false, 32, true, true, false));
-        assert!(!super::bar_over_match(r(0, 80, 1920, 1080), scr, false, 32, true, true, false));
-        assert!(!super::bar_over_match(r(0, 32, 1200, 1080), scr, false, 32, true, true, false));
-        assert!(!super::bar_over_match(r(0, 32, 1920, 1080), scr, false, 32, false, true, true));
-        assert!(!super::bar_over_match(r(0, 32, 1920, 1080), scr, false, 32, true, false, true));
+        assert!(super::bar_over_match(r(100, 100, 800, 600), scr, false, 32, true, true, true, || true));
+        assert!(super::bar_over_match(r(0, 32, 1920, 1080), scr, false, 32, true, true, false, || true));
+        assert!(!super::bar_over_match(r(0, 80, 1920, 1080), scr, false, 32, true, true, false, || true));
+        assert!(!super::bar_over_match(r(0, 32, 1200, 1080), scr, false, 32, true, true, false, || true));
+        assert!(!super::bar_over_match(r(0, 32, 1920, 1080), scr, false, 32, false, true, true, || true));
+        assert!(!super::bar_over_match(r(0, 32, 1920, 1080), scr, false, 32, true, false, true, || true));
+        // recent() 也可能来自别的虚拟桌面，最大化并不能绕过 cloaked 检查。
+        assert!(!super::bar_over_match(r(0, 32, 1920, 1080), scr, false, 32, true, true, true, || false));
         // 底部任务栏（low=true, bh=40）：贴底且宽度 ≥95% 命中，否则不命中
-        assert!(super::bar_over_match(r(0, 0, 1920, 1040), scr, true, 40, true, true, false));
-        assert!(!super::bar_over_match(r(0, 0, 1920, 900), scr, true, 40, true, true, false));
+        assert!(super::bar_over_match(r(0, 0, 1920, 1040), scr, true, 40, true, true, false, || true));
+        assert!(!super::bar_over_match(r(0, 0, 1920, 900), scr, true, 40, true, true, false, || true));
     }
 }

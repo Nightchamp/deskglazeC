@@ -2285,12 +2285,15 @@ impl App {
                     (p.surf.y - self.screen.top) as f32 / self.scale + r.y + r.h + 4.0,
                 );
                 let v = crate::settings::APP_VIEW_KEYS.iter().map(|&(lbl, key)| {
-                    let mut item = mi(crate::lang::tr(lbl), Act::AppsKey(Some(view), key)).check(cur.eq_ignore_ascii_case(key));
-                    if !key.is_empty() && !cur.eq_ignore_ascii_case(key) {
-                        if self.cfg.apps_key_for(None).eq_ignore_ascii_case(key) {
+                    let mut item = mi(crate::lang::tr(lbl), Act::AppsKey(Some(view), key)).check(crate::config::same_hotkey(&cur, key));
+                    if self.cfg.custom_uses_key(key) {
+                        item = item.hint(t!("set.hotkey.custom"));
+                        item.on = false;
+                    } else if !key.is_empty() && !crate::config::same_hotkey(&cur, key) {
+                        if crate::config::same_hotkey(self.cfg.apps_key_for(None), key) {
                             item = item.hint(t!("set.hotkey.default"));
                         } else if let Some(other) = (0..crate::launcher::VIEWS.len() as u8)
-                            .find(|&o| o != view && self.cfg.apps_key_for(Some(o)).eq_ignore_ascii_case(key))
+                            .find(|&o| o != view && crate::config::same_hotkey(self.cfg.apps_key_for(Some(o)), key))
                         {
                             item = item.hint(crate::lang::tr(crate::launcher::VIEWS[other as usize]));
                         }

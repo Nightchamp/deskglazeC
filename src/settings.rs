@@ -50,13 +50,13 @@ pub const APP_VIEW_KEYS: [(&str, &str); 8] = [
     ("set.hotkey.ctrlalt", "ctrl+alt+space"),
     ("set.hotkey.ctrlshift", "ctrl+shift+space"),
     ("Alt+Q", "alt+q"),
-    ("F12", "f12"),
+    ("Alt+Shift+Space", "alt+shift+space"),
 ];
 pub fn apps_key_label(k: &str) -> String {
     let k = k.trim();
     if k.is_empty() { return tr("set.off").into(); }
     APP_VIEW_KEYS.iter()
-        .find(|(_, v)| v.eq_ignore_ascii_case(k))
+        .find(|(_, v)| config::same_hotkey(v, k))
         .map(|(lbl, _)| tr(lbl).into())
         .unwrap_or_else(|| k.into())
 }
@@ -1438,7 +1438,7 @@ impl App {
     /// 打开应用面板的快捷键：默认样式 + 按面板样式分别绑定，应用面板页和快捷键页都有
     fn apps_key(&self, r: &mut Rows) {
         let key = self.cfg.apps_key();
-        r.seg(t!("set.hotkey.apps"), (r.l() - 32.0).max(r.x() + 110.0), &APP_KEYS.map(|k| tr(k.0)), APP_KEYS.iter().position(|k| k.1.eq_ignore_ascii_case(key)), |i| Act::AppsKey(None, APP_KEYS[i].1));
+        r.seg(t!("set.hotkey.apps"), (r.l() - 32.0).max(r.x() + 110.0), &APP_KEYS.map(|k| tr(k.0)), APP_KEYS.iter().position(|k| config::same_hotkey(k.1, key)), |i| Act::AppsKey(None, APP_KEYS[i].1));
         if !self.hot_bad.is_empty() { r.note(&t!("set.hotkey.bad", self.hot_bad.join(t!("set.sep")))); }
         if self.cfg.has_win_apps_key() {
             r.note(t!("set.hotkey.win.note"));

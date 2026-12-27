@@ -423,48 +423,21 @@ pub(crate) fn build_start_pins<'a>(
     use std::collections::HashSet;
     let mut out = vec![];
     let mut seen_target: HashSet<String> = HashSet::new();
-    let mut seen_id: HashSet<String> = HashSet::new();
-    let mut seen_exe: HashSet<String> = HashSet::new();
-    let mut seen_name: HashSet<String> = HashSet::new();
-    let mut mark = |target: &str, aumid: &str, exe_name: &str, name: &str, alt_name: &str| -> bool {
-        if !target.is_empty() && !seen_target.insert(target.to_lowercase()) {
-            return false;
-        }
-        if let Some(id) = target.strip_prefix(PREFIX) { seen_id.insert(id.to_lowercase()); }
-        if !aumid.is_empty() { seen_id.insert(aumid.to_lowercase()); }
-        if !exe_name.is_empty() { seen_exe.insert(exe_name.to_lowercase()); }
-        if !name.is_empty() { seen_name.insert(name.to_lowercase()); }
-        if !alt_name.is_empty() { seen_name.insert(alt_name.to_lowercase()); }
-        true
-    };
     if mode != 1 {
         for sp in sys {
+            if hidden.iter().any(|t| t.eq_ignore_ascii_case(&sp.target)) { continue; }
+            if !seen_target.insert(sp.target.to_lowercase()) { continue; }
             if let Some(app) = crate::startpins::match_app(sp, all) {
-                if hidden.contains(&app.target) { continue; }
-                let ex = if app.exe.is_empty() { &sp.exe } else { &app.exe };
-                if !mark(&app.target, &sp.aumid, ex, &app.name, &sp.name) { continue; }
                 out.push(StartPinView::App(app));
             } else {
-                if hidden.contains(&sp.target) { continue; }
-                if !mark(&sp.target, &sp.aumid, &sp.exe, &sp.name, "") { continue; }
                 out.push(StartPinView::Sys(Item::from_start_pin(sp)));
             }
         }
     }
     if mode != 0 {
         for &it in dock {
-            if mode == 2 {
-                let target_lo = it.target.to_lowercase();
-                let key_lo = it.key.to_lowercase();
-                let aumid_lo = it.aumid.to_lowercase();
-                let dock_exe = if !it.exe.is_empty() { exe(&it.exe) } else if key_lo.ends_with(".exe") { exe(&key_lo) } else { exe(&target_lo) };
-                let dup = (it.args.is_empty() && seen_target.contains(&target_lo))
-                    || seen_id.contains(&key_lo)
-                    || (!aumid_lo.is_empty() && seen_id.contains(&aumid_lo))
-                    || (it.args.is_empty() && !dock_exe.is_empty() && seen_exe.contains(&dock_exe))
-                    || (it.args.is_empty() && !it.name.is_empty() && seen_name.contains(&it.name.to_lowercase()));
-                if dup { continue; }
-            }
+            // 仅合并已确定相同的启动入口。不同路径、不同参数、同名应用应保留。
+            if mode == 2 && it.args.is_empty() && seen_target.contains(&it.target.to_lowercase()) { continue; }
             out.push(StartPinView::Dock(it));
         }
     }
@@ -1899,6 +1872,8 @@ impl App {
             if pins.is_empty() {
                 let hint = if self.cfg.apps_start_pins != 1 && crate::startpins::loading() {
                     t!("apps.loading")
+                } else if self.cfg.apps_start_pins != 1 && crate::startpins::failed() {
+                    t!("apps.pin.start.failed")
                 } else if self.cfg.apps_start_pins == 0 {
                     t!("apps.pin.start.empty")
                 } else {
@@ -2553,10 +2528,10 @@ mod tests {
         };
         let dock = vec![&dock_edge, &dock_pwa, &dock_code];
 
-        // 模式 0：仅系统开始菜单（前两项命中 AppsFolder，第三项保留原始 StartPin）
+        // 模式 0：仅系统开始菜单（只有完全相同的入口复用 AppsFolder）。
         let v0 = build_start_pins(0, &sys, &all, &dock, &[]);
         assert_eq!(v0.len(), 3);
-        assert!(matches!(v0[0], StartPinView::App(a) if a.name == "Edge"));
+        assert!(matches!(v0[0], StartPinView::Sys(ref a) if a.name == "Edge"));
         assert!(matches!(v0[1], StartPinView::App(a) if a.name == "Terminal"));
         assert!(matches!(v0[2], StartPinView::Sys(ref a) if a.name == "MyTool"));
 
@@ -2575,4 +2550,26 @@ mod tests {
         let v_hide = build_start_pins(0, &sys, &all, &dock, &["D:\\Tools\\mytool.exe".into()]);
         assert_eq!(v_hide.len(), 2);
     }
+    #[test]
+    fn distinct_start_shortcuts_are_preserved() {
+        use crate::startpins::StartPin;
+        let all = vec![it("Edge", "MSEdge", "C:\\Edge\\msedge.exe", "")];
+        let pin = |target: &str| StartPin {
+            name: "Edge".into(), target: target.into(), aumid: "MSEdge".into(), exe: "msedge".into()
+        };
+        let sys = vec![pin("C:\\work.lnk"), pin("C:\\personal.lnk")];
+        let dock = crate::dock::Item {
+            key: "MSEdge".into(), name: "Edge".into(), k: crate::dock::K::App,
+            target: "C:\\work.lnk".into(), args: "--profile-directory=Other".into(),
+            icon: String::new(), exe: "C:\\Edge\\msedge.exe".into(), aumid: "MSEdge".into(),
+            pinned: true, tray: false, group: String::new(), wins: vec![], kids: vec![],
+        };
+        let dock_items = [&dock];
+        let pins = build_start_pins(2, &sys, &all, &dock_items, &[]);
+        assert_eq!(pins.len(), 3);
+        assert!(matches!(pins[0].act(), Act::App(t) if t == sys[0].target));
+        assert!(matches!(pins[1].act(), Act::App(t) if t == sys[1].target));
+        assert!(matches!(pins[2].act(), Act::Launch(t, a) if t == dock.target && a == dock.args));
+    }
+
 }

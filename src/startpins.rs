@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Mutex;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// 从开始菜单导出文件里解析出的原始条目
@@ -39,6 +39,7 @@ struct State {
     stamp: String,
     cache_read: bool,
     ready: bool,
+    failed: bool,
     last_refresh: Option<Instant>,
 }
 
@@ -47,6 +48,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     stamp: String::new(),
     cache_read: false,
     ready: false,
+    failed: false,
     last_refresh: None,
 });
 static REFRESHING: AtomicBool = AtomicBool::new(false);
@@ -60,8 +62,9 @@ fn start_bin_stamp() -> Option<String> {
     for name in ["start2.bin", "start.bin"] {
         let p = base.join(name);
         if let Ok(m) = std::fs::metadata(&p) {
-            let secs = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
-            return Some(format!("{name}:{secs}:{}", m.len()));
+            if let Some(ns) = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()) {
+                return Some(format!("{name}:{ns}:{}", m.len()));
+            }
         }
     }
     None
@@ -72,7 +75,7 @@ fn clean_field(s: &str) -> String { s.replace(['|', '\r', '\n'], " ").trim().to_
 pub fn parse_cache(s: &str) -> Option<(String, Vec<StartPin>)> {
     let mut lines = s.lines();
     let head = lines.next()?.trim();
-    let stamp = head.strip_prefix("v1|")?.to_string();
+    let stamp = head.strip_prefix("v2|")?.to_string();
     let mut pins = vec![];
     for l in lines {
         if l.trim().is_empty() { continue; }
@@ -91,7 +94,7 @@ pub fn parse_cache(s: &str) -> Option<(String, Vec<StartPin>)> {
 }
 
 pub fn format_cache(stamp: &str, pins: &[StartPin]) -> String {
-    let mut out = format!("v1|{}\n", clean_field(stamp));
+    let mut out = format!("v2|{}\n", clean_field(stamp));
     for p in pins {
         out.push_str(&format!(
             "{}|{}|{}|{}\n",
@@ -117,6 +120,45 @@ fn ensure_cached() {
     }
 }
 
+impl State {
+    fn should_refresh(&self, stamp: Option<&str>, force: bool) -> bool {
+        if force { return true; }
+        // 导出失败不更新成功戳，也不覆盖上次成功的缓存；短暂退避后仍可重试。
+        if self.failed {
+            return self.last_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
+        }
+        if let Some(stamp) = stamp {
+            !self.ready || self.stamp != stamp
+        } else {
+            self.last_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+        }
+    }
+
+    fn finish(&mut self, stamp: &str, result: Option<(&[StartPin], bool)>) -> bool {
+        let was_failed = self.failed;
+        self.last_refresh = Some(Instant::now());
+        self.failed = !result.is_some_and(|(_, complete)| complete);
+        if let Some((pins, true)) = result {
+            let changed = !self.ready || was_failed || self.pins != pins;
+            self.pins = pins.to_vec();
+            self.stamp = stamp.into();
+            self.ready = true;
+            changed
+        } else {
+            // 失败（包括部分条目无法解析）不覆盖最近一次完整成功的内容和戳。
+            // 首次读取无旧缓存时，可展示已解析的临时列表，但仍会重试，也不会写磁盘。
+            let mut changed = !was_failed || !self.ready;
+            if !self.ready {
+                if let Some((pins, false)) = result {
+                    changed |= self.pins != pins;
+                    self.pins = pins.to_vec();
+                }
+            }
+            changed
+        }
+    }
+}
+
 /// 当前已知的系统开始菜单固定项（立即返回，不阻塞界面线程）
 pub fn list() -> Vec<StartPin> {
     ensure_cached();
@@ -130,6 +172,11 @@ pub fn loading() -> bool {
     !st.ready && REFRESHING.load(SeqCst)
 }
 
+/// 导出未成功，不能当作「没有固定项」。
+pub fn failed() -> bool {
+    STATE.lock().unwrap().failed
+}
+
 /// 根据目标路径反查开始菜单固定项的显示名称（右键菜单用）
 pub fn name_of(target: &str) -> Option<String> {
     ensure_cached();
@@ -141,16 +188,7 @@ pub fn name_of(target: &str) -> Option<String> {
 pub fn refresh(ui: HWND, force: bool) {
     ensure_cached();
     let cur_stamp = start_bin_stamp();
-    {
-        let st = STATE.lock().unwrap();
-        if !force {
-            if let Some(ref s) = cur_stamp {
-                if st.ready && st.stamp == *s { return; }
-            } else if st.last_refresh.is_some_and(|t| t.elapsed().as_secs() < 60) {
-                return;
-            }
-        }
-    }
+    if !STATE.lock().unwrap().should_refresh(cur_stamp.as_deref(), force) { return; }
     if REFRESHING.swap(true, SeqCst) { return; }
     let ui = ui.0 as isize;
     let spawn = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
@@ -160,35 +198,31 @@ pub fn refresh(ui: HWND, force: bool) {
         }
         let _guard = Guard;
         let stamp = start_bin_stamp().unwrap_or_else(|| "0".into());
-        let raw = export_raw_pins();
-        let pins = resolve_all(&raw);
-        let changed = {
-            let mut st = STATE.lock().unwrap();
-            let diff = st.pins != pins || !st.ready;
-            st.pins = pins.clone();
-            st.stamp = stamp.clone();
-            st.ready = true;
-            st.last_refresh = Some(Instant::now());
-            diff
-        };
-        let tmp = dir().join("startpins.tmp");
-        let _ = std::fs::create_dir_all(dir());
-        if std::fs::write(&tmp, format_cache(&stamp, &pins)).is_ok() {
-            let _ = std::fs::rename(&tmp, cache_file());
+        let pins = export_raw_pins().map(|raw| resolve_all(&raw));
+        let changed = STATE.lock().unwrap().finish(&stamp, pins.as_ref().map(|(v, complete)| (v.as_slice(), *complete)));
+        if let Some((pins, true)) = pins {
+            let tmp = dir().join("startpins.tmp");
+            let _ = std::fs::create_dir_all(dir());
+            if std::fs::write(&tmp, format_cache(&stamp, &pins)).is_ok() {
+                let _ = std::fs::rename(&tmp, cache_file());
+            }
         }
+        // 确保界面收到消息时 loading() 已不再为真。
+        drop(_guard);
         if changed && ui != 0 {
             unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_START_PINS), LPARAM(0)); }
         }
     });
     if spawn.is_err() {
+        STATE.lock().unwrap().finish("", None);
         REFRESHING.store(false, SeqCst);
     }
 }
 
 /// 解析 Windows 11 Export-StartLayout 导出的 JSON
-pub fn parse_win11_json(text: &str) -> Vec<RawPin> {
+pub fn parse_win11_json(text: &str) -> Option<Vec<RawPin>> {
     let text = text.trim_start_matches('\u{feff}');
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { return vec![] };
+    let v = serde_json::from_str::<serde_json::Value>(text).ok()?;
     let mut out = vec![];
     let mut seen = HashSet::new();
     fn push(out: &mut Vec<RawPin>, seen: &mut HashSet<String>, pin: RawPin) {
@@ -222,12 +256,11 @@ pub fn parse_win11_json(text: &str) -> Vec<RawPin> {
             _ => {}
         }
     }
-    if let Some(list) = v.get("pinnedList") {
-        walk(list, &mut out, &mut seen);
-    } else {
-        walk(&v, &mut out, &mut seen);
-    }
-    out
+    let list = v.get("pinnedList").or_else(|| v.get("primaryOEMPins")).unwrap_or(&v);
+    let entries = list.as_array()?;
+    walk(list, &mut out, &mut seen);
+    // 未识别的非空布局不是成功导出的空菜单。
+    (entries.is_empty() || !out.is_empty()).then_some(out)
 }
 
 fn xml_unescape(s: &str) -> String {
@@ -268,20 +301,30 @@ fn xml_attr(tag: &str, name: &str) -> Option<String> {
 }
 
 /// 解析 Windows 10 Export-StartLayout 导出的 XML
-pub fn parse_win10_xml(text: &str) -> Vec<RawPin> {
-    let text = text.trim_start_matches('\u{feff}');
+pub fn parse_win10_xml(text: &str) -> Option<Vec<RawPin>> {
+    let text = text.trim_start_matches('\u{feff}').trim();
+    // 只接受完整的 Export-StartLayout 布局，而非空文本、错误页面或截断的导出。
+    if !text.contains("<LayoutModificationTemplate") || !text.ends_with("</LayoutModificationTemplate>") {
+        return None;
+    }
     let mut out = vec![];
     let mut seen = HashSet::new();
     let mut rest = text;
+    let mut stack: Vec<&str> = vec![];
     while let Some(lt) = rest.find('<') {
         rest = &rest[lt + 1..];
-        let Some(gt) = rest.find('>') else { break };
+        let gt = rest.find('>')?;
         let tag = &rest[..gt];
         rest = &rest[gt + 1..];
         let trimmed = tag.trim_start();
-        if trimmed.starts_with('/') || trimmed.starts_with('!') || trimmed.starts_with('?') { continue; }
+        if trimmed.starts_with('!') || trimmed.starts_with('?') { continue; }
+        if let Some(end) = trimmed.strip_prefix('/') {
+            if stack.pop()? != end.trim() { return None; }
+            continue;
+        }
         let name_end = trimmed.find(|c: char| c.is_ascii_whitespace() || c == '/').unwrap_or(trimmed.len());
         let raw_name = &trimmed[..name_end];
+        if !trimmed.ends_with('/') { stack.push(raw_name); }
         let local = raw_name.rsplit(':').next().unwrap_or(raw_name);
         if !local.eq_ignore_ascii_case("Tile") && !local.eq_ignore_ascii_case("DesktopApplicationTile") {
             continue;
@@ -301,7 +344,7 @@ pub fn parse_win10_xml(text: &str) -> Vec<RawPin> {
             if seen.insert(key) { out.push(pin); }
         }
     }
-    out
+    stack.is_empty().then_some(out)
 }
 
 fn run_export(ext: &str, use_app_id: bool) -> Option<String> {
@@ -319,15 +362,27 @@ fn run_export(ext: &str, use_app_id: bool) -> Option<String> {
     } else {
         "Export-StartLayout -Path $env:DG_OUT"
     };
-    let status = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+    let powershell = PathBuf::from(std::env::var_os("SystemRoot")?)
+        .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    let mut child = Command::new(powershell)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("DG_OUT", &tmp)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(0x0800_0000)
-        .status()
+        .spawn()
         .ok()?;
+    let began = Instant::now();
+    let status = loop {
+        if let Ok(Some(status)) = child.try_wait() { break status; }
+        if began.elapsed() >= Duration::from_secs(20) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
     if !status.success() { return None; }
     std::fs::read_to_string(&tmp).ok().filter(|s| !s.trim().is_empty())
 }
@@ -345,20 +400,18 @@ fn legacy_startmenu_pins() -> Vec<RawPin> {
     out
 }
 
-fn export_raw_pins() -> Vec<RawPin> {
-    let pins = if crate::sys::win10() {
-        run_export("xml", true)
-            .or_else(|| run_export("xml", false))
-            .map(|s| parse_win10_xml(&s))
-            .unwrap_or_default()
+fn export_raw_pins() -> Option<Vec<RawPin>> {
+    if crate::sys::win10() {
+        run_export("xml", false).and_then(|s| parse_win10_xml(&s))
+            .or_else(|| run_export("xml", true).and_then(|s| parse_win10_xml(&s)))
+            .or_else(|| {
+                let legacy = legacy_startmenu_pins();
+                (!legacy.is_empty()).then_some(legacy)
+            })
     } else {
-        run_export("json", false)
-            .map(|s| parse_win11_json(&s))
-            .filter(|v| !v.is_empty())
-            .or_else(|| run_export("xml", true).map(|s| parse_win10_xml(&s)))
-            .unwrap_or_default()
-    };
-    if pins.is_empty() { legacy_startmenu_pins() } else { pins }
+        run_export("json", false).and_then(|s| parse_win11_json(&s))
+            .or_else(|| run_export("xml", false).and_then(|s| parse_win10_xml(&s)))
+    }
 }
 
 fn file_stem(p: &str) -> String {
@@ -377,8 +430,9 @@ fn fallback_id_name(id: &str) -> String {
     file_stem(tail)
 }
 
-fn resolve_all(raw: &[RawPin]) -> Vec<StartPin> {
-    unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+fn resolve_all(raw: &[RawPin]) -> (Vec<StartPin>, bool) {
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let mut complete = true;
     let mut out = vec![];
     let mut seen = HashSet::new();
     for item in raw {
@@ -411,47 +465,23 @@ fn resolve_all(raw: &[RawPin]) -> Vec<StartPin> {
             }
         };
         if let Some(pin) = resolved {
-            let key = if !pin.aumid.is_empty() {
-                format!("a:{}", pin.aumid.to_lowercase())
-            } else {
-                format!("t:{}", pin.target.to_lowercase())
-            };
+            // AUMID/EXE 不足以识别快捷方式的启动行为（参数、工作目录等）。
+            let key = pin.target.to_lowercase();
             if seen.insert(key) {
                 out.push(pin);
             }
+        } else {
+            complete = false;
         }
     }
-    out
+    if com { unsafe { CoUninitialize(); } }
+    (out, complete)
 }
 
 /// 在 AppsFolder 全量列表中为系统开始菜单固定项寻找最匹配条目
 pub fn match_app<'a>(pin: &StartPin, all: &'a [crate::launcher::Item]) -> Option<&'a crate::launcher::Item> {
-    if let Some(it) = all.iter().find(|i| i.target.eq_ignore_ascii_case(&pin.target)) {
-        return Some(it);
-    }
-    if !pin.aumid.is_empty() {
-        let full = format!("{}{}", crate::launcher::PREFIX, pin.aumid);
-        if let Some(it) = all.iter().find(|i| i.target.eq_ignore_ascii_case(&full)) {
-            return Some(it);
-        }
-    }
-    if !pin.exe.is_empty() {
-        if !pin.name.is_empty() {
-            if let Some(it) = all.iter().find(|i| i.tier < 2 && i.exe.eq_ignore_ascii_case(&pin.exe) && i.name.eq_ignore_ascii_case(&pin.name)) {
-                return Some(it);
-            }
-        }
-        let mut by_exe = all.iter().filter(|i| i.tier == 0 && i.exe.eq_ignore_ascii_case(&pin.exe));
-        if let (Some(first), None) = (by_exe.next(), by_exe.next()) {
-            return Some(first);
-        }
-    }
-    if !pin.name.is_empty() {
-        if let Some(it) = all.iter().find(|i| i.tier < 2 && i.name.eq_ignore_ascii_case(&pin.name)) {
-            return Some(it);
-        }
-    }
-    None
+    // 只能复用相同的启动入口，不能以 EXE、显示名或快捷方式的 AUMID 替换原入口。
+    all.iter().find(|i| i.target.eq_ignore_ascii_case(&pin.target))
 }
 
 #[cfg(test)]
@@ -469,7 +499,7 @@ mod tests {
             {\"items\":[{\"packagedAppId\":\"Microsoft.WindowsCalculator_8wekyb3d8bbwe!App\"}]}
         ]}";
         assert_eq!(
-            parse_win11_json(json),
+            parse_win11_json(json).unwrap(),
             vec![
                 RawPin::AppId("Microsoft.WindowsStore_8wekyb3d8bbwe!App".into()),
                 RawPin::Link("%ALLUSERSPROFILE%\\Microsoft\\Windows\\Start Menu\\Programs\\Microsoft Edge.lnk".into()),
@@ -496,7 +526,7 @@ mod tests {
           </DefaultLayoutOverride>
         </LayoutModificationTemplate>"#;
         assert_eq!(
-            parse_win10_xml(xml),
+            parse_win10_xml(xml).unwrap(),
             vec![
                 RawPin::AppId("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into()),
                 RawPin::AppId("Microsoft.Windows.Explorer".into()),
@@ -521,7 +551,7 @@ mod tests {
     }
 
     #[test]
-    fn match_app_prefers_exact_then_aumid_then_exe_then_name() {
+    fn match_app_only_reuses_identical_launch_target() {
         let all = vec![
             crate::launcher::Item::new("Microsoft Edge", "MSEdge", "C:\\Program Files\\Edge\\msedge.exe", ""),
             crate::launcher::Item::new("计算器", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", "", ""),
@@ -530,9 +560,57 @@ mod tests {
         assert_eq!(match_app(&p_uwp, &all).map(|i| i.name.as_str()), Some("计算器"));
 
         let p_lnk = StartPin { name: "Edge".into(), target: "C:\\ProgramData\\...\\Microsoft Edge.lnk".into(), aumid: "MSEdge".into(), exe: "msedge".into() };
-        assert_eq!(match_app(&p_lnk, &all).map(|i| i.name.as_str()), Some("Microsoft Edge"));
+        assert!(match_app(&p_lnk, &all).is_none());
 
         let p_exe = StartPin { name: "Edge".into(), target: "C:\\edge.lnk".into(), aumid: String::new(), exe: "msedge".into() };
-        assert_eq!(match_app(&p_exe, &all).map(|i| i.name.as_str()), Some("Microsoft Edge"));
+        assert!(match_app(&p_exe, &all).is_none());
     }
+    #[test]
+    fn empty_layout_is_distinct_from_failed_export() {
+        assert_eq!(parse_win11_json(r#"{"pinnedList":[]}"#), Some(vec![]));
+        assert_eq!(parse_win11_json("{}"), None);
+        assert_eq!(parse_win11_json(r#"{"pinnedList":[{"unknown":"value"}]}"#), None);
+        assert_eq!(parse_win11_json("broken JSON"), None);
+        assert_eq!(parse_win10_xml("<LayoutModificationTemplate></LayoutModificationTemplate>"), Some(vec![]));
+        assert_eq!(parse_win10_xml("<LayoutModificationTemplate><a></LayoutModificationTemplate>"), None);
+        assert_eq!(parse_win10_xml(""), None);
+        // 旧版曾把失败当成空菜单持久化；不能再读作成功缓存。
+        assert!(parse_cache("v1|start2.bin:123:456\n").is_none());
+    }
+
+    #[test]
+    fn failed_refresh_preserves_cache_and_retries_same_stamp() {
+        let mut st = State::default();
+        let pins = [StartPin { name: "Browser".into(), target: "browser.exe".into(), ..Default::default() }];
+        assert!(st.finish("old", Some((&pins, true))));
+        assert!(!st.should_refresh(Some("old"), false));
+        assert!(st.finish("new", None));
+        assert_eq!(st.stamp, "old");
+        assert_eq!(st.pins, pins);
+        assert!(!st.should_refresh(Some("new"), false));
+        st.last_refresh = Some(Instant::now() - Duration::from_secs(16));
+        assert!(st.should_refresh(Some("new"), false));
+        assert!(st.finish("new", Some((&[], true))));
+        assert!(st.pins.is_empty());
+        assert!(!st.failed);
+        assert!(!st.should_refresh(Some("new"), false));
+    }
+
+    #[test]
+    fn partial_refresh_keeps_existing_cache_or_shows_provisional_pins() {
+        let mut st = State::default();
+        let pins = [StartPin { target: "one.lnk".into(), ..Default::default() }];
+        assert!(st.finish("partial", Some((&pins, false))));
+        assert!(!st.ready && st.failed);
+        assert_eq!(st.pins, pins);
+        assert!(st.stamp.is_empty());
+        let complete = [pins[0].clone(), StartPin { target: "two.lnk".into(), ..Default::default() }];
+        assert!(st.finish("complete", Some((&complete, true))));
+        assert!(st.finish("partial-again", Some((&pins, false))));
+        assert_eq!(st.stamp, "complete");
+        assert_eq!(st.pins, complete);
+        st.last_refresh = Some(Instant::now() - Duration::from_secs(16));
+        assert!(st.should_refresh(Some("partial-again"), false));
+    }
+
 }
